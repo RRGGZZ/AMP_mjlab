@@ -26,7 +26,7 @@ import torch.optim as optim
 
 from rsl_rl.modules import ActorCritic
 from rsl_rl.modules.rnd import RandomNetworkDistillation
-from rsl_rl.storage import ReplayBuffer, RolloutStorage
+from rsl_rl.storage import FeatureReplayBuffer, ReplayBuffer, RolloutStorage
 from rsl_rl.utils import string_to_callable
 
 
@@ -42,7 +42,12 @@ class AMPPPO:
         discriminator,
         amp_data,
         amp_normalizer,
+        mpc_discriminator=None,
+        mpc_normalizer=None,
         amp_replay_buffer_size=100000,
+        mpc_replay_buffer_size=100000,
+        mpc_adv_loss_coef=1.0,
+        mpc_grad_penalty=10.0,
         min_std=None,
         num_learning_epochs=1,
         num_mini_batches=1,
@@ -119,6 +124,26 @@ class AMPPPO:
         self.amp_storage = ReplayBuffer(discriminator.input_dim // 2, amp_replay_buffer_size, device)
         self.amp_data = amp_data
         self.amp_normalizer = amp_normalizer
+        self.mpc_discriminator = mpc_discriminator
+        self.mpc_normalizer = mpc_normalizer
+        self.mpc_adv_loss_coef = float(mpc_adv_loss_coef)
+        self.mpc_grad_penalty = float(mpc_grad_penalty)
+        self.last_mpc_adv_reward = None
+        if self.mpc_discriminator is not None:
+            self.mpc_discriminator.to(self.device)
+            self.mpc_policy_storage = FeatureReplayBuffer(
+                self.mpc_discriminator.input_dim,
+                mpc_replay_buffer_size,
+                device,
+            )
+            self.mpc_expert_storage = FeatureReplayBuffer(
+                self.mpc_discriminator.input_dim,
+                mpc_replay_buffer_size,
+                device,
+            )
+        else:
+            self.mpc_policy_storage = None
+            self.mpc_expert_storage = None
 
         # PPO components
         self.policy = policy
@@ -129,6 +154,13 @@ class AMPPPO:
             {"params": self.discriminator.trunk.parameters(), "weight_decay": 10e-4, "name": "amp_trunk"},
             {"params": self.discriminator.amp_linear.parameters(), "weight_decay": 10e-2, "name": "amp_head"},
         ]
+        if self.mpc_discriminator is not None:
+            params.extend(
+                [
+                    {"params": self.mpc_discriminator.trunk.parameters(), "weight_decay": 10e-4, "name": "mpc_trunk"},
+                    {"params": self.mpc_discriminator.amp_linear.parameters(), "weight_decay": 10e-2, "name": "mpc_head"},
+                ]
+            )
         self.optimizer = optim.Adam(params, lr=learning_rate)
         # Create rollout storage
         self.storage: RolloutStorage = None  # type: ignore
@@ -215,6 +247,44 @@ class AMPPPO:
         self.amp_transition.clear()
         self.policy.reset(dones)
 
+    def compute_mpc_adv_reward(
+        self,
+        obs: torch.Tensor,
+        policy_actions: torch.Tensor,
+        expert_actions: torch.Tensor,
+        mask: torch.Tensor,
+        reward_scale: float = 1.0,
+    ) -> torch.Tensor:
+        if self.mpc_discriminator is None:
+            return torch.zeros(obs.shape[0], device=self.device)
+
+        mask = mask.to(self.device, dtype=torch.bool)
+        if not torch.any(mask):
+            self.last_mpc_adv_reward = torch.zeros(obs.shape[0], device=self.device)
+            return self.last_mpc_adv_reward
+
+        policy_features = self._build_mpc_features(obs, policy_actions)
+        expert_features = self._build_mpc_features(obs, expert_actions)
+        self.mpc_policy_storage.insert(policy_features, mask)
+        self.mpc_expert_storage.insert(expert_features, mask)
+        reward, _ = self.mpc_discriminator.predict_feature_reward(
+            policy_features,
+            normalizer=self.mpc_normalizer,
+        )
+        reward = reward * float(reward_scale)
+        reward = torch.where(mask, reward, torch.zeros_like(reward))
+        self.last_mpc_adv_reward = reward
+        return reward
+
+    def _build_mpc_features(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        return torch.cat(
+            [
+                obs.detach().to(self.device, dtype=torch.float32),
+                actions.detach().to(self.device, dtype=torch.float32),
+            ],
+            dim=-1,
+        )
+
     def compute_returns(self, last_critic_obs):
         # compute value for the last step
         last_values = self.policy.evaluate(last_critic_obs).detach()
@@ -230,6 +300,10 @@ class AMPPPO:
         mean_grad_pen_loss = 0
         mean_policy_pred = 0
         mean_expert_pred = 0
+        mean_mpc_loss = 0
+        mean_mpc_grad_pen_loss = 0
+        mean_mpc_policy_pred = 0
+        mean_mpc_expert_pred = 0
         # -- RND loss
         if self.rnd:
             mean_rnd_loss = 0
@@ -257,6 +331,24 @@ class AMPPPO:
             self.num_learning_epochs * self.num_mini_batches,
             self.storage.num_envs * self.storage.num_transitions_per_env // self.num_mini_batches,
         )
+        if (
+            self.mpc_discriminator is not None
+            and self.mpc_policy_storage is not None
+            and self.mpc_expert_storage is not None
+            and self.mpc_policy_storage.num_samples > 0
+            and self.mpc_expert_storage.num_samples > 0
+        ):
+            mpc_policy_generator = self.mpc_policy_storage.feed_forward_generator(
+                self.num_learning_epochs * self.num_mini_batches,
+                self.storage.num_envs * self.storage.num_transitions_per_env // self.num_mini_batches,
+            )
+            mpc_expert_generator = self.mpc_expert_storage.feed_forward_generator(
+                self.num_learning_epochs * self.num_mini_batches,
+                self.storage.num_envs * self.storage.num_transitions_per_env // self.num_mini_batches,
+            )
+        else:
+            mpc_policy_generator = None
+            mpc_expert_generator = None
 
         # iterate over batches
         for sample, sample_amp_policy, sample_amp_expert in zip(generator, amp_policy_generator, amp_expert_generator):
@@ -449,6 +541,50 @@ class AMPPPO:
             grad_pen_loss = self.discriminator.compute_grad_pen(*sample_amp_expert, lambda_=10)
             loss += self.amploss_coef * amp_loss + self.amploss_coef * grad_pen_loss
 
+            mpc_policy_features_for_norm = None
+            mpc_expert_features_for_norm = None
+            if self.mpc_discriminator is not None and mpc_policy_generator is not None and mpc_expert_generator is not None:
+                try:
+                    mpc_policy_features = next(mpc_policy_generator)
+                    mpc_expert_features = next(mpc_expert_generator)
+                except StopIteration:
+                    mpc_policy_features = None
+                    mpc_expert_features = None
+                if mpc_policy_features is not None and mpc_expert_features is not None:
+                    mpc_policy_features_for_norm = mpc_policy_features
+                    mpc_expert_features_for_norm = mpc_expert_features
+                    if self.mpc_normalizer is not None:
+                        with torch.no_grad():
+                            mpc_policy_features = self.mpc_normalizer.normalize_torch(
+                                mpc_policy_features, self.device
+                            )
+                            mpc_expert_features = self.mpc_normalizer.normalize_torch(
+                                mpc_expert_features, self.device
+                            )
+                    mpc_policy_d = self.mpc_discriminator(mpc_policy_features)
+                    mpc_expert_d = self.mpc_discriminator(mpc_expert_features)
+                    mpc_expert_loss = torch.nn.MSELoss()(
+                        mpc_expert_d, torch.ones(mpc_expert_d.size(), device=self.device)
+                    )
+                    mpc_policy_loss = torch.nn.MSELoss()(
+                        mpc_policy_d, -1 * torch.ones(mpc_policy_d.size(), device=self.device)
+                    )
+                    mpc_loss = 0.5 * (mpc_expert_loss + mpc_policy_loss)
+                    mpc_grad_pen_loss = self.mpc_discriminator.compute_grad_pen_features(
+                        mpc_expert_features, lambda_=self.mpc_grad_penalty
+                    )
+                    loss += self.mpc_adv_loss_coef * (mpc_loss + mpc_grad_pen_loss)
+                else:
+                    mpc_loss = torch.zeros((), device=self.device)
+                    mpc_grad_pen_loss = torch.zeros((), device=self.device)
+                    mpc_policy_d = torch.zeros((1, 1), device=self.device)
+                    mpc_expert_d = torch.zeros((1, 1), device=self.device)
+            else:
+                mpc_loss = torch.zeros((), device=self.device)
+                mpc_grad_pen_loss = torch.zeros((), device=self.device)
+                mpc_policy_d = torch.zeros((1, 1), device=self.device)
+                mpc_expert_d = torch.zeros((1, 1), device=self.device)
+
             # Compute the gradients
             # -- For PPO
             self.optimizer.zero_grad()
@@ -497,6 +633,11 @@ class AMPPPO:
             if self.amp_normalizer is not None:
                 self.amp_normalizer.update(policy_state.cpu().numpy())
                 self.amp_normalizer.update(expert_state.cpu().numpy())
+            if self.mpc_normalizer is not None and self.mpc_discriminator is not None:
+                if mpc_policy_features_for_norm is not None and mpc_policy_features_for_norm.numel() > 1:
+                    self.mpc_normalizer.update(mpc_policy_features_for_norm.detach().cpu().numpy())
+                if mpc_expert_features_for_norm is not None and mpc_expert_features_for_norm.numel() > 1:
+                    self.mpc_normalizer.update(mpc_expert_features_for_norm.detach().cpu().numpy())
 
             # Store the losses
             effective_updates += 1
@@ -507,6 +648,10 @@ class AMPPPO:
             mean_grad_pen_loss += grad_pen_loss.item()
             mean_policy_pred += policy_d.mean().item()
             mean_expert_pred += expert_d.mean().item()
+            mean_mpc_loss += mpc_loss.item()
+            mean_mpc_grad_pen_loss += mpc_grad_pen_loss.item()
+            mean_mpc_policy_pred += mpc_policy_d.mean().item()
+            mean_mpc_expert_pred += mpc_expert_d.mean().item()
             # -- RND loss
             if mean_rnd_loss is not None:
                 mean_rnd_loss += rnd_loss.item()
@@ -530,6 +675,10 @@ class AMPPPO:
         mean_grad_pen_loss /= num_updates
         mean_policy_pred /= num_updates
         mean_expert_pred /= num_updates
+        mean_mpc_loss /= num_updates
+        mean_mpc_grad_pen_loss /= num_updates
+        mean_mpc_policy_pred /= num_updates
+        mean_mpc_expert_pred /= num_updates
         self.storage.clear()
 
         # construct the loss dictionary
@@ -543,6 +692,15 @@ class AMPPPO:
             "amp_expert_pred": mean_expert_pred,
             "skipped_non_finite_batches": float(skipped_non_finite_batches),
         }
+        if self.mpc_discriminator is not None:
+            loss_dict.update(
+                {
+                    "mpc_adv": mean_mpc_loss,
+                    "mpc_adv_grad_pen": mean_mpc_grad_pen_loss,
+                    "mpc_adv_policy_pred": mean_mpc_policy_pred,
+                    "mpc_adv_expert_pred": mean_mpc_expert_pred,
+                }
+            )
         if self.rnd:
             loss_dict["rnd"] = mean_rnd_loss
         if self.symmetry:
@@ -558,14 +716,22 @@ class AMPPPO:
         """Broadcast model parameters to all GPUs."""
         # obtain the model parameters on current GPU
         model_params = [self.policy.state_dict()]
+        model_params.append(self.discriminator.state_dict())
+        if self.mpc_discriminator is not None:
+            model_params.append(self.mpc_discriminator.state_dict())
         if self.rnd:
             model_params.append(self.rnd.predictor.state_dict())
         # broadcast the model parameters
         torch.distributed.broadcast_object_list(model_params, src=0)
         # load the model parameters on all GPUs from source GPU
         self.policy.load_state_dict(model_params[0])
+        self.discriminator.load_state_dict(model_params[1])
+        model_idx = 2
+        if self.mpc_discriminator is not None:
+            self.mpc_discriminator.load_state_dict(model_params[model_idx])
+            model_idx += 1
         if self.rnd:
-            self.rnd.predictor.load_state_dict(model_params[1])
+            self.rnd.predictor.load_state_dict(model_params[model_idx])
 
     def get_policy(self):
         """Return the policy module."""
@@ -589,6 +755,9 @@ class AMPPPO:
             "discriminator_state_dict": self.discriminator.state_dict(),
             "amp_normalizer": self.amp_normalizer,
         }
+        if self.mpc_discriminator is not None:
+            result["mpc_discriminator_state_dict"] = self.mpc_discriminator.state_dict()
+            result["mpc_normalizer"] = self.mpc_normalizer
         return result
 
     def load(self, loaded_dict: dict, load_cfg: dict | None = None, strict: bool = True) -> bool:
@@ -629,6 +798,10 @@ class AMPPPO:
             self.discriminator.load_state_dict(loaded_dict["discriminator_state_dict"])
         if "amp_normalizer" in loaded_dict:
             self.amp_normalizer = loaded_dict["amp_normalizer"]
+        if self.mpc_discriminator is not None and "mpc_discriminator_state_dict" in loaded_dict:
+            self.mpc_discriminator.load_state_dict(loaded_dict["mpc_discriminator_state_dict"])
+        if "mpc_normalizer" in loaded_dict:
+            self.mpc_normalizer = loaded_dict["mpc_normalizer"]
 
         return load_actor and load_critic
 
@@ -639,6 +812,9 @@ class AMPPPO:
         """
         # Create a tensor to store the gradients
         grads = [param.grad.view(-1) for param in self.policy.parameters() if param.grad is not None]
+        grads += [param.grad.view(-1) for param in self.discriminator.parameters() if param.grad is not None]
+        if self.mpc_discriminator is not None:
+            grads += [param.grad.view(-1) for param in self.mpc_discriminator.parameters() if param.grad is not None]
         if self.rnd:
             grads += [param.grad.view(-1) for param in self.rnd.parameters() if param.grad is not None]
         all_grads = torch.cat(grads)
@@ -649,6 +825,9 @@ class AMPPPO:
 
         # Get all parameters
         all_params = self.policy.parameters()
+        all_params = chain(all_params, self.discriminator.parameters())
+        if self.mpc_discriminator is not None:
+            all_params = chain(all_params, self.mpc_discriminator.parameters())
         if self.rnd:
             all_params = chain(all_params, self.rnd.parameters())
 

@@ -19,6 +19,7 @@
 """Implementation of transitions storage for RL-agent."""
 
 from .replay_buffer import ReplayBuffer
+from .feature_replay_buffer import FeatureReplayBuffer
 from .rollout_storage import RolloutStorage
 
-__all__ = ["RolloutStorage", "ReplayBuffer"]
+__all__ = ["RolloutStorage", "ReplayBuffer", "FeatureReplayBuffer"]

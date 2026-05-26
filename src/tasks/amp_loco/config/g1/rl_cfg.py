@@ -29,6 +29,7 @@ class RslRlAmpRunnerCfg(RslRlOnPolicyRunnerCfg):
   min_normalized_std: List[float] = field(default_factory=lambda: [0.05] * 29)
   amp_body_names: tuple = ()
   amp_anchor_name: str = ""
+  mpc_adv: dict = field(default_factory=dict)
 
 
 def g1_amp_ppo_runner_cfg() -> RslRlAmpRunnerCfg:
@@ -92,4 +93,32 @@ def g1_amp_ppo_runner_cfg() -> RslRlAmpRunnerCfg:
       "right_wrist_yaw_link",
     ),
     amp_anchor_name="torso_link",
+    mpc_adv={
+      "enabled": True,
+      "reward_coef": 0.05,
+      "discr_hidden_dims": [512, 256, 128],
+      "replay_buffer_size": 100000,
+      "loss_coef": 1.0,
+      "grad_penalty": 10.0,
+      "use_spider": True,
+      "strict_spider": False,
+      "fallback_to_reference_ctrl": True,
+      "query_stride": 4,
+      "max_envs": 16,
+      "action_clip": 10.0,
+      "guidance_action_clip": 10.0,
+      "reward_decay_steps": 0,
+      "min_reward_scale": 1.0,
+      "robot_type": "g1",
+      "embodiment_type": "humanoid",
+      "ctrl_dt": 0.02,
+      "knot_dt": 0.02,
+      "trace_dt": 0.01,
+      "horizon": 0.4,
+      "num_samples": 512,
+      "max_num_iterations": 4,
+      "temperature": 0.6,
+      "contact_body_names": ["left_ankle_roll_link", "right_ankle_roll_link"],
+      "contact_rew_scale": 0.0,
+    },
   )

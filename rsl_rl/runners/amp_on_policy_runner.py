@@ -37,6 +37,7 @@ from rsl_rl.modules import (
     StudentTeacherRecurrent,
 )
 from rsl_rl.utils import AMPLoader, Normalizer, store_code_state
+from src.tasks.amp_loco.spider_mpc_expert import SpiderMpcExpert
 
 
 def _migrate_train_cfg(train_cfg: dict) -> None:
@@ -99,6 +100,9 @@ class AmpOnPolicyRunner:
         _migrate_train_cfg(train_cfg)
         self.cfg = train_cfg
         self.alg_cfg = train_cfg["algorithm"]
+        self.alg_cfg.pop("mpc_replay_buffer_size", None)
+        self.alg_cfg.pop("mpc_adv_loss_coef", None)
+        self.alg_cfg.pop("mpc_grad_penalty", None)
         self.policy_cfg = train_cfg["policy"]
         self.device = device
         self.env = env
@@ -179,6 +183,22 @@ class AmpOnPolicyRunner:
             device,
             train_cfg["amp_task_reward_lerp"],
         ).to(self.device)
+        self.mpc_expert = None
+        mpc_discriminator = None
+        mpc_normalizer = None
+        mpc_adv_cfg = train_cfg.get("mpc_adv", None)
+        if bool((mpc_adv_cfg or {}).get("enabled", False)):
+            mpc_adv_cfg = dict(mpc_adv_cfg)
+            self.mpc_expert = SpiderMpcExpert(self.env, mpc_adv_cfg, self.device)
+            mpc_feature_dim = num_obs + self.env.num_actions
+            mpc_normalizer = Normalizer(mpc_feature_dim)
+            mpc_discriminator = Discriminator(
+                mpc_feature_dim,
+                float(mpc_adv_cfg.get("reward_coef", 0.05)),
+                list(mpc_adv_cfg.get("discr_hidden_dims", [512, 256, 128])),
+                device,
+                0.0,
+            ).to(self.device)
         min_std_values = list(train_cfg["min_normalized_std"])
         num_actions = self.env.num_actions
         if len(min_std_values) == 0:
@@ -209,6 +229,11 @@ class AmpOnPolicyRunner:
             discriminator,
             amp_data,
             amp_normalizer,
+            mpc_discriminator=mpc_discriminator,
+            mpc_normalizer=mpc_normalizer,
+            mpc_replay_buffer_size=int((mpc_adv_cfg or {}).get("replay_buffer_size", 100000)),
+            mpc_adv_loss_coef=float((mpc_adv_cfg or {}).get("loss_coef", 1.0)),
+            mpc_grad_penalty=float((mpc_adv_cfg or {}).get("grad_penalty", 10.0)),
             device=self.device,
             min_std=min_std,
             **self.alg_cfg,
@@ -321,6 +346,17 @@ class AmpOnPolicyRunner:
                 for _ in range(self.num_steps_per_env):
                     # Sample actions
                     actions = self.alg.act(obs, privileged_obs, amp_obs)
+                    mpc_reward = None
+                    if self.mpc_expert is not None:
+                        mpc_result = self.mpc_expert.query(actions)
+                        if mpc_result is not None:
+                            mpc_reward = self.alg.compute_mpc_adv_reward(
+                                obs,
+                                actions,
+                                mpc_result.expert_actions,
+                                mpc_result.mask,
+                                reward_scale=mpc_result.info.get("reward_scale", 1.0),
+                            )
                     # Step the environment
                     obs, rewards, dones, infos = _unpack_step(*self.env.step(actions.to(self.env.device)))
                     next_amp_obs = infos["observations"]["amp"]
@@ -352,8 +388,14 @@ class AmpOnPolicyRunner:
                     rewards = self.alg.discriminator.predict_amp_reward(
                         amp_obs, next_amp_obs_with_term, rewards, normalizer=self.alg.amp_normalizer
                     )[0]
+                    if mpc_reward is not None:
+                        rewards = rewards + mpc_reward
+                        infos.setdefault("log", {})
+                        infos["log"]["mpc_adv_reward"] = mpc_reward.mean()
                     amp_obs = torch.clone(next_amp_obs)
                     self.alg.process_env_step(rewards, dones, infos, next_amp_obs_with_term)
+                    if self.mpc_expert is not None and len(reset_env_ids) > 0:
+                        self.mpc_expert.reset_envs(reset_env_ids.to(self.device))
 
                     # Extract intrinsic rewards (only for logging)
                     intrinsic_rewards = self.alg.intrinsic_rewards if self.alg.rnd else None
@@ -541,6 +583,9 @@ class AmpOnPolicyRunner:
             "iter": self.current_learning_iteration,
             "infos": infos,
         }
+        if self.alg.mpc_discriminator is not None:
+            saved_dict["mpc_discriminator_state_dict"] = self.alg.mpc_discriminator.state_dict()
+            saved_dict["mpc_normalizer"] = self.alg.mpc_normalizer
         # -- Save RND model if used
         if self.alg.rnd:
             saved_dict["rnd_state_dict"] = self.alg.rnd.state_dict()
@@ -587,6 +632,10 @@ class AmpOnPolicyRunner:
             self.alg.discriminator.load_state_dict(loaded_dict["discriminator_state_dict"])
         if "amp_normalizer" in loaded_dict:
             self.alg.amp_normalizer = loaded_dict["amp_normalizer"]
+        if self.alg.mpc_discriminator is not None and "mpc_discriminator_state_dict" in loaded_dict:
+            self.alg.mpc_discriminator.load_state_dict(loaded_dict["mpc_discriminator_state_dict"])
+        if "mpc_normalizer" in loaded_dict:
+            self.alg.mpc_normalizer = loaded_dict["mpc_normalizer"]
         # -- Load RND model if used
         if self.alg.rnd:
             self.alg.rnd.load_state_dict(loaded_dict["rnd_state_dict"])
@@ -645,6 +694,8 @@ class AmpOnPolicyRunner:
         # -- PPO
         self.alg.policy.train()
         self.alg.discriminator.train()
+        if self.alg.mpc_discriminator is not None:
+            self.alg.mpc_discriminator.train()
         # -- RND
         if self.alg.rnd:
             self.alg.rnd.train()
@@ -657,6 +708,8 @@ class AmpOnPolicyRunner:
         # -- PPO
         self.alg.policy.eval()
         self.alg.discriminator.eval()
+        if self.alg.mpc_discriminator is not None:
+            self.alg.mpc_discriminator.eval()
         # -- RND
         if self.alg.rnd:
             self.alg.rnd.eval()

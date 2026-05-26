@@ -111,6 +111,23 @@ class Discriminator(nn.Module):
         grad_pen = lambda_ * (grad.norm(2, dim=1) - 0).pow(2).mean()
         return grad_pen
 
+    def compute_grad_pen_features(self, expert_features, lambda_=10):
+        """Compute a gradient penalty for single-vector discriminator inputs."""
+        expert_features = expert_features.detach().clone()
+        expert_features.requires_grad = True
+
+        disc = self.amp_linear(self.trunk(expert_features))
+        ones = torch.ones(disc.size(), device=disc.device)
+        grad = autograd.grad(
+            outputs=disc,
+            inputs=expert_features,
+            grad_outputs=ones,
+            create_graph=True,
+            retain_graph=True,
+            only_inputs=True,
+        )[0]
+        return lambda_ * (grad.norm(2, dim=1) - 0).pow(2).mean()
+
     def predict_amp_reward(self, state, next_state, task_reward, normalizer=None):
         """
         Predict the AMP reward given current and next states, optionally interpolated with a task reward.
@@ -140,6 +157,21 @@ class Discriminator(nn.Module):
                 reward = self._lerp_reward(reward, task_reward.unsqueeze(-1))
             self.train()
 
+            reward = reward.squeeze(-1)
+        return reward, d
+
+    def predict_feature_reward(self, features, normalizer=None):
+        """Predict discriminator reward for already-built feature vectors."""
+        with torch.no_grad():
+            self.eval()
+            if normalizer is not None:
+                features = normalizer.normalize_torch(features, self.device)
+
+            d = self.amp_linear(self.trunk(features))
+            reward = self.amp_reward_coef * torch.clamp(
+                1 - (1 / 4) * torch.square(d - 1), min=0
+            )
+            self.train()
             reward = reward.squeeze(-1)
         return reward, d
 
