@@ -98,19 +98,20 @@ def g1_amp_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.events["foot_friction"].params["asset_cfg"].geom_names = geom_names
   cfg.events["base_com"].params["asset_cfg"].body_names = ("torso_link",)
 
-  # Configure motion reset to sample from the entire motion with a delay.
-  cfg.events["init_motion_loader"].params["delay_reset_env_ratio"] = 0.4
-  cfg.events["init_motion_loader"].params["max_delay_steps"] = 250
+  # Keep the default G1 AMP curriculum upright. The recovery clip intentionally
+  # contains fall/get-up frames, so enabling delayed recovery reset makes many
+  # training envs start from side-lying poses.
+  cfg.events["init_motion_loader"].params["delay_reset_env_ratio"] = 0.0
+  cfg.events["init_motion_loader"].params["max_delay_steps"] = 0
 
   # Set motion data path for startup loader and reset.
   _motion_base = os.path.join(
     os.path.dirname(__file__), "..", "..", "..", "..", "assets", "motions", "g1", "amp"
   )
   _motion_dir = os.path.abspath(os.path.join(_motion_base, "WalkandRun"))
-  _recovery_dir = os.path.abspath(os.path.join(_motion_base, "Recovery"))
 
   cfg.events["init_motion_loader"].params["motion_dir"] = _motion_dir
-  cfg.events["init_motion_loader"].params["recovery_dir"] = _recovery_dir
+  cfg.events["init_motion_loader"].params["recovery_dir"] = None
   cfg.events["reset_from_motion"].params["motion_dir"] = _motion_dir
 
   cfg.rewards["track_anchor_linear_velocity"].params["anchor_cfg"].body_names = (anchor_name,)
@@ -157,7 +158,9 @@ def g1_amp_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       params={},
     )
 
-    cfg.events["init_motion_loader"].params["delay_reset_env_ratio"] = 1.0
+    cfg.events["init_motion_loader"].params["delay_reset_env_ratio"] = 0.0
+    cfg.events["init_motion_loader"].params["max_delay_steps"] = 0
+    cfg.events["init_motion_loader"].params["recovery_dir"] = None
 
     # if cfg.scene.terrain is not None:
     #   if cfg.scene.terrain.terrain_generator is not None:
